@@ -16,6 +16,7 @@
 #include "dir.h"
 #include "environment.h"
 #include "gettext.h"
+#include "hashmap.h"
 #include "name-hash.h"
 #include "object-file.h"
 #include "path.h"
@@ -496,6 +497,114 @@ static int match_pathspec_item(struct index_state *istate,
 	return 0;
 }
 
+static int match_literal_index_bucket(struct index_state *istate,
+				      const struct pathspec *ps,
+				      const char *key, int key_len,
+				      const char *name, int namelen,
+				      int prefix, char *seen,
+				      unsigned flags, int retval)
+{
+	const struct pathspec_literal_index *idx = ps->literal_index;
+	unsigned int bucket = memhash(key, key_len) & idx->table_mask;
+	int i;
+
+	for (i = idx->buckets[bucket]; i >= 0; i = idx->next[i]) {
+		const struct pathspec_item *item = &ps->items[i];
+		int item_key_len = pathspec_literal_key_len(item->match,
+							    item->len);
+		int how;
+
+		if (item_key_len != key_len ||
+		    memcmp(item->match, key, key_len))
+			continue;
+
+		if (seen && seen[i] == MATCHED_EXACTLY)
+			continue;
+
+		how = match_pathspec_item(istate, item, prefix, name,
+					  namelen, flags);
+		if (how) {
+			if (retval < how)
+				retval = how;
+			if (seen && seen[i] < how)
+				seen[i] = how;
+			if (!seen && retval == MATCHED_EXACTLY)
+				return retval;
+		}
+	}
+	return retval;
+}
+
+static int do_match_pathspec_literal(struct index_state *istate,
+				     const struct pathspec *ps,
+				     const char *full_name, int full_namelen,
+				     int prefix, char *seen,
+				     unsigned flags)
+{
+	const struct pathspec_literal_index *idx = ps->literal_index;
+	const char *name = full_name + prefix;
+	int namelen = full_namelen - prefix;
+	int retval = 0;
+	int pos;
+
+	/* Probe exact full path first (when not ending with '/'). */
+	if (full_namelen > 0 && full_name[full_namelen - 1] != '/') {
+		retval = match_literal_index_bucket(istate, ps, full_name,
+						    full_namelen, name,
+						    namelen, prefix, seen,
+						    flags, retval);
+		if (!seen && retval == MATCHED_EXACTLY)
+			return retval;
+	}
+
+	/* Probe each directory boundary ('/') from deepest to shallowest. */
+	for (pos = full_namelen - 1; pos > 0 && pos >= prefix; pos--) {
+		if (full_name[pos] != '/')
+			continue;
+		retval = match_literal_index_bucket(istate, ps, full_name,
+						    pos, name, namelen,
+						    prefix, seen, flags,
+						    retval);
+		if (!seen && retval == MATCHED_EXACTLY)
+			return retval;
+	}
+
+	/*
+	 * If prefix ends mid-component (neither at '/' nor just before '/'),
+	 * probe full_name[0..prefix-1] to catch items where item->len == prefix.
+	 */
+	if (prefix > 0 && prefix < full_namelen &&
+	    full_name[prefix - 1] != '/' && full_name[prefix] != '/') {
+		retval = match_literal_index_bucket(istate, ps, full_name,
+						    prefix, name, namelen,
+						    prefix, seen, flags,
+						    retval);
+		if (!seen && retval == MATCHED_EXACTLY)
+			return retval;
+	}
+
+	/*
+	 * If prefix ends with '/', items where item->len == prefix have their
+	 * trailing '/' stripped in the index (key_len == prefix - 1).
+	 */
+	if (prefix > 0 && full_name[prefix - 1] == '/') {
+		retval = match_literal_index_bucket(istate, ps, full_name,
+						    prefix - 1, name, namelen,
+						    prefix, seen, flags,
+						    retval);
+		if (!seen && retval == MATCHED_EXACTLY)
+			return retval;
+	}
+
+	/* Probe empty pathspec (e.g. ".") if present. */
+	if (idx->has_empty && !prefix)
+		retval = match_literal_index_bucket(istate, ps, "", 0,
+						    name, namelen, prefix,
+						    seen, flags, retval);
+
+	return retval;
+}
+
 /*
  * do_match_pathspec() is meant to ONLY be called by
  * match_pathspec_with_flags(); calling it directly risks pathspecs
@@ -543,6 +652,13 @@ static int do_match_pathspec(struct index_state *istate,
 		else
 			return 0;
 	}
+
+	if (ps->literal_index &&
+	    !(flags & (DO_MATCH_EXCLUDE | DO_MATCH_LEADING_PATHSPEC)) &&
+	    (!prefix || (namelen >= prefix &&
+			 !memcmp(name, ps->items[0].match, prefix))))
+		return do_match_pathspec_literal(istate, ps, name, namelen,
+						 prefix, seen, flags);
 
 	name += prefix;
 	namelen -= prefix;

@@ -6,6 +6,7 @@
 #include "dir.h"
 #include "environment.h"
 #include "gettext.h"
+#include "hashmap.h"
 #include "pathspec.h"
 #include "attr.h"
 #include "read-cache.h"
@@ -592,6 +593,64 @@ static void NORETURN unsupported_magic(const char *pattern,
 	    pattern, sb.buf);
 }
 
+#define PATHSPEC_LITERAL_INDEX_MIN 16
+#define PATHSPEC_LITERAL_INDEX_MAGIC \
+	(PATHSPEC_FROMTOP | PATHSPEC_LITERAL | PATHSPEC_GLOB)
+
+static void free_literal_pathspec_index(struct pathspec *pathspec)
+{
+	if (!pathspec->literal_index)
+		return;
+	free(pathspec->literal_index->buckets);
+	free(pathspec->literal_index->next);
+	FREE_AND_NULL(pathspec->literal_index);
+}
+
+static void build_literal_pathspec_index(struct pathspec *pathspec)
+{
+	struct pathspec_literal_index *idx;
+	size_t table_size;
+	int i;
+
+	if (pathspec->nr < PATHSPEC_LITERAL_INDEX_MIN ||
+	    pathspec->has_wildcard ||
+	    (pathspec->magic & ~PATHSPEC_LITERAL_INDEX_MAGIC))
+		return;
+
+	table_size = 32;
+	while (table_size < (size_t)pathspec->nr * 2) {
+		if (table_size > (size_t)UINT_MAX / 2)
+			return;
+		table_size <<= 1;
+	}
+
+	idx = xcalloc(1, sizeof(*idx));
+	idx->table_mask = (unsigned int)(table_size - 1);
+	ALLOC_ARRAY(idx->buckets, table_size);
+	ALLOC_ARRAY(idx->next, pathspec->nr);
+
+	for (size_t b = 0; b < table_size; b++)
+		idx->buckets[b] = -1;
+
+	/*
+	 * Insert in ascending order so bucket traversal visits items in
+	 * descending index order, matching do_match_pathspec()'s linear loop.
+	 */
+	for (i = 0; i < pathspec->nr; i++) {
+		const struct pathspec_item *item = &pathspec->items[i];
+		int key_len = pathspec_literal_key_len(item->match, item->len);
+		unsigned int bucket = memhash(item->match, key_len) &
+				      idx->table_mask;
+
+		if (!key_len)
+			idx->has_empty = 1;
+		idx->next[i] = idx->buckets[bucket];
+		idx->buckets[bucket] = i;
+	}
+
+	pathspec->literal_index = idx;
+}
+
 void parse_pathspec(struct pathspec *pathspec,
 		    unsigned magic_mask, unsigned flags,
 		    const char *prefix, const char **argv)
@@ -682,6 +741,8 @@ void parse_pathspec(struct pathspec *pathspec,
 			BUG("PATHSPEC_MAXDEPTH_VALID and PATHSPEC_KEEP_ORDER are incompatible");
 		QSORT(pathspec->items, pathspec->nr, pathspec_item_cmp);
 	}
+
+	build_literal_pathspec_index(pathspec);
 }
 
 void parse_pathspec_file(struct pathspec *pathspec, unsigned magic_mask,
@@ -725,6 +786,7 @@ void copy_pathspec(struct pathspec *dst, const struct pathspec *src)
 	int i, j;
 
 	*dst = *src;
+	dst->literal_index = NULL;
 	DUP_ARRAY(dst->items, src->items, dst->nr);
 
 	for (i = 0; i < dst->nr; i++) {
@@ -742,6 +804,8 @@ void copy_pathspec(struct pathspec *dst, const struct pathspec *src)
 
 		d->attr_check = attr_check_dup(s->attr_check);
 	}
+
+	build_literal_pathspec_index(dst);
 }
 
 void clear_pathspec(struct pathspec *pathspec)
@@ -760,6 +824,7 @@ void clear_pathspec(struct pathspec *pathspec)
 			attr_check_free(pathspec->items[i].attr_check);
 	}
 
+	free_literal_pathspec_index(pathspec);
 	FREE_AND_NULL(pathspec->items);
 	pathspec->nr = 0;
 }

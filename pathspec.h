@@ -22,6 +22,20 @@ struct index_state;
 
 #define PATHSPEC_ONESTAR 1	/* the pathspec pattern satisfies GFNM_ONESTAR */
 
+struct pathspec_literal_index {
+	unsigned int table_mask;
+	int *buckets;
+	int *next;
+	unsigned int has_empty:1;
+};
+
+static inline int pathspec_literal_key_len(const char *match, int len)
+{
+	if (len > 0 && match[len - 1] == '/')
+		return len - 1;
+	return len;
+}
+
 /**
  * See glossary-content.txt for the syntax of pathspec.
  * In memory, a pathspec set is represented by "struct pathspec" and is
@@ -53,6 +67,7 @@ struct pathspec {
 		} *attr_match;
 		struct attr_check *attr_check;
 	} *items;
+	struct pathspec_literal_index *literal_index;
 };
 
 #define GUARD_PATHSPEC(ps, mask) \
